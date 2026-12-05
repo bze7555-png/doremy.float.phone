@@ -1,0 +1,225 @@
+name: Build Float Local APK (experimental)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NEXT_PUBLIC_SELF_HOSTED_MODE: "true"
+      NEXT_PUBLIC_LOCAL_APK: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+      NODE_OPTIONS: "--max-old-space-size=6144"
+      SHELL_SITE_URL: "https://float-local.invalid"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Apply local-only adaptation (temporary checkout)
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import shutil
+
+          root = Path('.')
+          def replace(path, old, new):
+              p = root / path
+              s = p.read_text(encoding='utf-8')
+              if s.count(old) != 1:
+                  raise SystemExit(f'Unexpected source structure: {path}, anchor {old[:100]!r}')
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+
+          # Static export: server-only routes and middleware cannot run inside a WebView.
+          # Changes take place in the temporary CI checkout only.
+          for p in ('app/api', 'app/manifest.webmanifest', 'app/personal-shortcut-run', 'app/shortcut-run'):
+              shutil.rmtree(root / p)
+          (root / 'middleware.ts').unlink()
+          replace('next.config.mjs', '  typedRoutes: true,', '''  typedRoutes: true,
+            output: "export",
+            trailingSlash: true,
+            images: { unoptimized: true },''')
+          # Preserve the original Next app and local_user account mechanism.
+          replace('components/pwa-registrar.tsx', '    if (process.env.NODE_ENV !== "production") return;', '''    if (process.env.NEXT_PUBLIC_LOCAL_APK === "true") return;
+              if (process.env.NODE_ENV !== "production") return;''')
+          # Same-origin server calls fail explicitly instead of leaking requests to a host.
+          (root / 'public/local-apk-api.js').write_text(r"""(function () {
+            const originalFetch = window.fetch.bind(window);
+            window.fetch = function (input, init) {
+              let url;
+              try { url = new URL(input instanceof Request ? input.url : String(input), location.href); }
+              catch (_) { return originalFetch(input, init); }
+              if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) return originalFetch(input, init);
+              const method = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+              const route = url.pathname.replace(/\/+$/, '');
+              let status = 503;
+              let body = {ok: false, error: '本地实验版：此功能依赖尚未迁移的服务端接口。'};
+              if (method === 'GET' && route === '/api/auth/me') {
+                status = 200;
+                body = {ok: true, account: {id:'local_user', username:'local_user', displayName:'本地用户', status:'active'}};
+              } else if (method === 'GET' && route === '/api/online/config') {
+                status = 200; body = {ok: true, configured: false};
+              }
+              return Promise.resolve(new Response(JSON.stringify(body), {status, headers: {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}}));
+            };
+          })();
+          """, encoding='utf-8')
+          replace('app/layout.tsx', 'import type { ReactNode } from "react";', '''import type { ReactNode } from "react";
+          import Script from "next/script";''')
+          replace('app/layout.tsx', '      <body>', '''      <body>
+                  <Script src="/local-apk-api.js" strategy="beforeInteractive" />''')
+          # Separate application ID and local origin: never overwrite the user's online APK.
+          gradle = 'android-shell/app/build.gradle'
+          replace(gradle, 'applicationId "app.floatphone.shell"', 'applicationId "app.floatphone.shell.local"')
+          replace(gradle, 'versionName "1.0.29"', 'versionName "1.0.29-local.1"')
+          replace('android-shell/app/src/main/res/values/strings.xml', '<string name="app_name">float</string>', '<string name="app_name">Float Local</string>')
+          base = 'android-shell/app/src/main/java/app/floatphone/shell/'
+          activity = base + 'MainActivity.kt'
+          # Intercept only the reserved .invalid HTTPS origin. No live website is used.
+          replace(activity, '        webView.webViewClient = object : WebViewClient() {\n            override fun onPageStarted', '''        webView.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                          if (!isTrustedShellOrigin(request.url.toString())) return super.shouldInterceptRequest(view, request)
+                          return LocalWebAssets.serve(assets, request)
+                      }
+
+                      override fun onPageStarted''')
+          replace(activity, 'if (url.host == Uri.parse(SITE_URL).host) return false', 'if (isTrustedShellOrigin(url.toString())) return false')
+          replace(activity, 'extra.takeIf { it.startsWith(SITE_URL) }', 'extra.takeIf { isTrustedShellOrigin(it) }')
+          replace(activity, 'takeIf { it.startsWith(SITE_URL) }', 'takeIf { isTrustedShellOrigin(it) }')
+          # Disable native cloud push and its watchdog, leaving the other original bridges in place.
+          replace(base + 'PushService.kt', '''        fun start(context: Context) {
+                      if (running) return
+                      val intent = Intent(context, PushService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                      else context.startService(intent)
+                  }''', '''        fun start(context: Context) {
+                      // Local APK: no remote push backend.
+                  }''')
+          p = root / (base + 'PushService.kt')
+          s = p.read_text(encoding='utf-8')
+          a = s.index('        fun scheduleWatchdog(context: Context) {')
+          b = s.index('\n    }\n\n    private val client', a)
+          s = s[:a] + '        fun scheduleWatchdog(context: Context) { /* Local APK: cloud watchdog disabled. */ }\n' + s[b:]
+          p.write_text(s, encoding='utf-8')
+          replace(base + 'CallControlService.kt', '        val connection = (URL(url).openConnection() as HttpURLConnection).apply {', '''        // Local APK has no cloud bridge endpoint.
+                  if (MainActivity.SITE_URL == "https://float-local.invalid") return null
+                  val connection = (URL(url).openConnection() as HttpURLConnection).apply {''')
+          (root / (base + 'LocalWebAssets.kt')).write_text(r"""package app.floatphone.shell
+
+          import android.content.res.AssetManager
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import java.io.ByteArrayInputStream
+          import java.io.FileNotFoundException
+          import java.net.URLConnection
+          import java.util.Locale
+
+          /** Serve the compiled Next static export from APK assets, on a stable local HTTPS origin. */
+          internal object LocalWebAssets {
+              private fun json(status: Int, reason: String, body: String) = WebResourceResponse(
+                  "application/json", "UTF-8", status, reason,
+                  mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
+              )
+
+              fun serve(assets: AssetManager, request: WebResourceRequest): WebResourceResponse {
+                  val path = (request.url.path ?: "/").trimStart('/')
+                  if (path.split('/').any { it == ".." || it == "." } || path.contains('\\') || path.contains('\u0000')) {
+                      return json(400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid path\"}")
+                  }
+                  if (path.startsWith("api/") || path == "api") {
+                      return json(503, "Service Unavailable", "{\"ok\":false,\"error\":\"Local APK: server API unavailable\"}")
+                  }
+                  if (request.method != "GET" && request.method != "HEAD") {
+                      return json(405, "Method Not Allowed", "{\"ok\":false}")
+                  }
+                  val clean = path.trimEnd('/')
+                  val candidates = when {
+                      clean.isEmpty() -> listOf("index.html")
+                      path.endsWith('/') -> listOf("$clean/index.html")
+                      else -> listOf(clean, "$clean/index.html", "$clean.html")
+                  }
+                  for (candidate in candidates) {
+                      val stream = try { assets.open("local-web/$candidate", AssetManager.ACCESS_STREAMING) }
+                      catch (_: FileNotFoundException) { continue }
+                      catch (_: java.io.IOException) { continue }
+                      val ext = candidate.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                      val mime = when (ext) {
+                          "html" -> "text/html"
+                          "js", "mjs" -> "application/javascript"
+                          "css" -> "text/css"
+                          "json", "map", "gltf" -> "application/json"
+                          "txt" -> "text/plain"
+                          "webmanifest" -> "application/manifest+json"
+                          "wasm" -> "application/wasm"
+                          "woff" -> "font/woff"
+                          "woff2" -> "font/woff2"
+                          "ttf" -> "font/ttf"
+                          "otf" -> "font/otf"
+                          "svg" -> "image/svg+xml"
+                          "webp" -> "image/webp"
+                          "avif" -> "image/avif"
+                          "glb" -> "model/gltf-binary"
+                          "mp3" -> "audio/mpeg"
+                          "ogg" -> "audio/ogg"
+                          "mp4" -> "video/mp4"
+                          else -> URLConnection.guessContentTypeFromName(candidate) ?: "application/octet-stream"
+                      }
+                      val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime.contains("json") || mime == "image/svg+xml") "UTF-8" else null
+                      return WebResourceResponse(mime, encoding, 200, "OK", mapOf("Cache-Control" to "no-cache"), stream)
+                  }
+                  return json(404, "Not Found", "{\"ok\":false,\"error\":\"Bundled file not found\"}")
+              }
+          }
+          """, encoding='utf-8')
+          print('Local APK source adaptation applied successfully.')
+          PYCODE
+      - name: Check original Android security baseline
+        run: node scripts/check-android-permissions.mjs
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Compile and export local frontend
+        run: |
+          npm run build
+          test -s out/index.html
+          test -s out/local-apk-api.js
+          test -d out/_next/static
+          if [ -d out/_next/static/css ]; then node scripts/restore-backdrop-filter.mjs --dir out/_next/static/css; fi
+      - name: Bundle compiled resources inside APK
+        run: |
+          mkdir -p android-shell/app/src/main/assets/local-web
+          cp -a out/. android-shell/app/src/main/assets/local-web/
+          cp LICENSE NOTICE android-shell/app/src/main/assets/
+          du -sh android-shell/app/src/main/assets/local-web
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.11.1"
+      - name: Compile local APK
+        run: gradle -p android-shell assembleDebug
+      - name: Verify APK contains local frontend and valid signature
+        shell: bash
+        run: |
+          APK=android-shell/app/build/outputs/apk/debug/app-debug.apk
+          unzip -tq "$APK"
+          unzip -l "$APK" | grep -F 'assets/local-web/index.html'
+          unzip -l "$APK" | grep -F 'assets/local-web/local-apk-api.js'
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose "$APK"
+          cp "$APK" Float-Local-experimental.apk
+      - name: Downloadable local APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Float-Local-experimental
+          path: Float-Local-experimental.apk
+          if-no-files-found: error
